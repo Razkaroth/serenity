@@ -77,6 +77,13 @@ let
 
     exec setpriv --reuid="$HERMES_UID" --regid="$HERMES_GID" --init-groups "$@"
   '';
+  rootlessEntrypoint = pkgs.writeShellScript "hermes-alter-rootless-entrypoint" ''
+    set -eu
+    # Rootless alters never become root and never install sudo. Host units
+    # pre-create state directories owned by the alter UID:GID.
+    mkdir -p "''${HOME}/.local/state/hermes/gateway-locks"
+    exec "$@"
+  '';
 
   commonSettings = {
     custom_providers = [
@@ -125,6 +132,20 @@ let
       stateDir = "/var/lib/hermes-${name}";
       camofoxStateDir = "/var/lib/hermes-camofox-${name}";
       camofoxEnabled = alter.camofox.enable;
+      rootless = alter.rootless;
+      entrypoint = if rootless then rootlessEntrypoint else containerEntrypoint;
+      dockerUserArgs =
+        lib.optionals rootless [
+          "--user"
+          ''"$(id -u ${userName}):$(id -g ${userName})"''
+        ];
+      hardeningArgs = lib.optionals rootless [
+        "--security-opt=no-new-privileges:true"
+        "--cap-drop=ALL"
+        "--read-only"
+        "--tmpfs"
+        "/tmp:rw,nosuid,nodev,noexec"
+      ];
       settings = lib.recursiveUpdate commonSettings (lib.recursiveUpdate (
         lib.optionalAttrs camofoxEnabled {
           browser.camofox.user_id = userName;
@@ -136,17 +157,19 @@ let
         package = hermesPackage.outPath;
         network = networkName;
         extraDockerArgs = alter.extraDockerArgs;
+        rootless = alter.rootless;
       });
+      execUser = if rootless then ''"$(id -u ${userName}):$(id -g ${userName})"'' else "hermes";
       alterCommand = pkgs.writeShellScriptBin commandName ''
         docker=/run/current-system/sw/bin/docker
         container=${serviceName}
 
         if [ -t 0 ] && [ -t 1 ]; then
-          exec /run/wrappers/bin/sudo -n "$docker" exec --interactive --tty --user hermes "$container" \
+          exec /run/wrappers/bin/sudo -n "$docker" exec --interactive --tty --user ${execUser} "$container" \
             /data/current-package/bin/hermes "$@"
         fi
 
-        exec /run/wrappers/bin/sudo -n "$docker" exec --user hermes "$container" \
+        exec /run/wrappers/bin/sudo -n "$docker" exec --user ${execUser} "$container" \
           /data/current-package/bin/hermes "$@"
       '';
     in
@@ -253,9 +276,9 @@ let
           ''}
 
           ln -sfn ${hermesPackage} ${stateDir}/current-package
-          ln -sfn ${containerEntrypoint} ${stateDir}/current-entrypoint
+          ln -sfn ${entrypoint} ${stateDir}/current-entrypoint
           ${pkgs.nix}/bin/nix-store --add-root ${stateDir}/.gc-root --indirect -r ${hermesPackage} 2>/dev/null || true
-          ${pkgs.nix}/bin/nix-store --add-root ${stateDir}/.gc-root-entrypoint --indirect -r ${containerEntrypoint} 2>/dev/null || true
+          ${pkgs.nix}/bin/nix-store --add-root ${stateDir}/.gc-root-entrypoint --indirect -r ${entrypoint} 2>/dev/null || true
 
           if ! docker inspect ${serviceName} >/dev/null 2>&1 || [ ! -f ${stateDir}/.container-identity ] || [ "$(cat ${stateDir}/.container-identity)" != "${identity}" ]; then
             docker rm --force ${serviceName} 2>/dev/null || true
@@ -272,7 +295,7 @@ let
               --env HERMES_MANAGED=true \
               --env HOME=/home/hermes \
               --env MESSAGING_CWD=/data/workspace \
-              ${lib.concatMapStrings (arg: "${lib.escapeShellArg arg} \\\n    ") alter.extraDockerArgs}${alter.image} \
+              ${lib.concatMapStrings (arg: "${arg} \\\n    ") dockerUserArgs}${lib.concatMapStrings (arg: "${lib.escapeShellArg arg} \\\n    ") hardeningArgs}${lib.concatMapStrings (arg: "${lib.escapeShellArg arg} \\\n    ") alter.extraDockerArgs}${alter.image} \
               /data/current-package/bin/hermes gateway run --replace
             echo ${identity} > ${stateDir}/.container-identity
           fi
@@ -353,6 +376,11 @@ in
             type = types.lines;
             default = "";
             description = "Extra non-secret environment lines appended to this alter's .env.";
+          };
+          rootless = mkOption {
+            type = types.bool;
+            default = false;
+            description = "Run the alter container as the host alter UID:GID with no sudo and no root entrypoint.";
           };
         };
       }));

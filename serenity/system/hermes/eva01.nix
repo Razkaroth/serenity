@@ -3,7 +3,7 @@
 # Isolated Hermes alter. After rebuild:
 #   1. Fill /home/raz/.config/hermes/.env.eva01 from eva01/env.example
 #   2. Log in to openai-codex inside the alter
-#   3. Link or recover the cloned Signal account
+#   3. Link or recover the cloned Signal account as hermes-eva01
 #   4. Restart hermes-signal-eva01 and hermes-alter-eva01
 { lib, pkgs, ... }:
 
@@ -32,6 +32,7 @@ let
     '';
   };
 
+  signalUser = "hermes-eva01";
   signalStateDir = "/var/lib/hermes-eva01-signal";
   signalDataDir = "${signalStateDir}/signal-cli";
   signalServiceName = "hermes-signal-eva01";
@@ -52,8 +53,14 @@ in
     fi
   '';
 
+  systemd.tmpfiles.rules = [
+    "d ${signalStateDir} 0770 ${signalUser} ${signalUser} -"
+    "d ${signalDataDir} 0770 ${signalUser} ${signalUser} -"
+  ];
+
   services.hermes-alters.instances.eva01 = {
     enable = true;
+    rootless = true;
     envFile = envFile;
     soulFile = ./eva01/SOUL.md;
     camofox.enable = false;
@@ -105,7 +112,9 @@ in
   };
 
   # Keep the unauthenticated signal-cli HTTP daemon on the EVA01 Docker
-  # network only. Do not publish port 8080 on the host.
+  # network only. The Nix-built signal-cli binary does not chown or drop
+  # privileges at startup, so the container can start as the host
+  # hermes-eva01 UID:GID with no sudo and no root entrypoint.
   systemd.services.${signalServiceName} = {
     description = "signal-cli HTTP daemon for Hermes alter EVA01";
     wantedBy = [ "multi-user.target" ];
@@ -123,13 +132,14 @@ in
       Restart = "on-failure";
       RestartSec = 5;
       StateDirectory = "hermes-eva01-signal";
+      StateDirectoryMode = "0770";
       EnvironmentFile = envFile;
     };
     preStart = ''
       docker rm --force ${signalServiceName} 2>/dev/null || true
+      install -d -o ${signalUser} -g ${signalUser} -m 0770 ${signalStateDir} ${signalDataDir}
     '';
     script = ''
-      install -d -o hermes-eva01 -g hermes-eva01 -m 0770 ${signalDataDir}
       if [ -z "''${SIGNAL_ACCOUNT:-}" ]; then
         echo "SIGNAL_ACCOUNT is empty in ${envFile}; link or register the Signal account, then restart ${signalServiceName}."
         exit 0
@@ -137,8 +147,14 @@ in
       exec docker run --rm \
         --name ${signalServiceName} \
         --network ${alterNetwork} \
+        --user "$(id -u ${signalUser}):$(id -g ${signalUser})" \
+        --security-opt=no-new-privileges:true \
+        --cap-drop=ALL \
+        --read-only \
+        --tmpfs /tmp:rw,nosuid,nodev,noexec \
         --volume /nix/store:/nix/store:ro \
         --volume ${signalStateDir}:/data \
+        --env HOME=/data \
         --env SIGNAL_ACCOUNT \
         ubuntu:24.04 \
         ${signal-cli}/bin/signal-cli \
