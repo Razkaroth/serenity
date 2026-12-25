@@ -32,8 +32,10 @@ let
     '';
   };
 
-  signalDataDir = "/var/lib/hermes-eva01/signal-cli";
-  signalHttp = "0.0.0.0:18080";
+  signalStateDir = "/var/lib/hermes-eva01-signal";
+  signalDataDir = "${signalStateDir}/signal-cli";
+  signalServiceName = "hermes-signal-eva01";
+  alterNetwork = "hermes-alter-eva01";
   envFile = "/home/raz/.config/hermes/.env.eva01";
   envExample = ./eva01/env.example;
 in
@@ -55,11 +57,10 @@ in
     envFile = envFile;
     soulFile = ./eva01/SOUL.md;
     camofox.enable = false;
-    extraAfter = [ "hermes-signal-eva01.service" ];
-    extraDockerArgs = [ "--add-host=host.docker.internal:host-gateway" ];
+    extraAfter = [ "${signalServiceName}.service" ];
     extraEnv = ''
       CODEX_HOME=/data/.codex
-      SIGNAL_HTTP_URL=http://host.docker.internal:18080
+      SIGNAL_HTTP_URL=http://${signalServiceName}:8080
     '';
     settings = {
       model = {
@@ -103,30 +104,50 @@ in
     };
   };
 
-  systemd.services.hermes-signal-eva01 = {
+  # Keep the unauthenticated signal-cli HTTP daemon on the EVA01 Docker
+  # network only. Do not publish port 8080 on the host.
+  systemd.services.${signalServiceName} = {
     description = "signal-cli HTTP daemon for Hermes alter EVA01";
     wantedBy = [ "multi-user.target" ];
-    after = [ "network-online.target" ];
-    wants = [ "network-online.target" ];
+    after = [
+      "docker.service"
+      "hermes-alter-eva01-network.service"
+    ];
+    requires = [
+      "docker.service"
+      "hermes-alter-eva01-network.service"
+    ];
+    path = [ pkgs.docker-client ];
     serviceConfig = {
       Type = "simple";
-      User = "hermes-eva01";
-      Group = "hermes-eva01";
       Restart = "on-failure";
       RestartSec = 5;
-      StateDirectory = "hermes-eva01";
+      StateDirectory = "hermes-eva01-signal";
       EnvironmentFile = envFile;
     };
+    preStart = ''
+      docker rm --force ${signalServiceName} 2>/dev/null || true
+    '';
     script = ''
       install -d -o hermes-eva01 -g hermes-eva01 -m 0770 ${signalDataDir}
       if [ -z "''${SIGNAL_ACCOUNT:-}" ]; then
-        echo "SIGNAL_ACCOUNT is empty in ${envFile}; link or register the Signal account, then restart hermes-signal-eva01."
+        echo "SIGNAL_ACCOUNT is empty in ${envFile}; link or register the Signal account, then restart ${signalServiceName}."
         exit 0
       fi
-      exec ${signal-cli}/bin/signal-cli \
-        -d ${signalDataDir} \
-        -a "$SIGNAL_ACCOUNT" \
-        daemon --http ${signalHttp} --ignore-stories --no-receive-stdout
+      exec docker run --rm \
+        --name ${signalServiceName} \
+        --network ${alterNetwork} \
+        --volume /nix/store:/nix/store:ro \
+        --volume ${signalStateDir}:/data \
+        --env SIGNAL_ACCOUNT \
+        ubuntu:24.04 \
+        ${signal-cli}/bin/signal-cli \
+          -d /data/signal-cli \
+          -a "$SIGNAL_ACCOUNT" \
+          daemon --http 0.0.0.0:8080 --ignore-stories --no-receive-stdout
+    '';
+    preStop = ''
+      docker stop -t 10 ${signalServiceName} || true
     '';
   };
 }
