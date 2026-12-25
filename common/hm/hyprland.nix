@@ -2,6 +2,8 @@
 {
   wayland.windowManager.hyprland = {
     enable = true;
+    # Caelestia's configs are hyprlang, not Hyprland 0.55+ Lua configs.
+    configType = "hyprlang";
     extraConfig = ''
       source = ~/.config/hypr/main.conf
     '';

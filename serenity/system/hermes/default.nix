@@ -18,7 +18,6 @@ in
     ./c2-server.nix
     ./plugins.nix
     ./spawn-hermes.nix
-    ./tts-neutts-docker.nix
   ];
 
   # The host CLI uses sudo -n docker to enter the root-owned Hermes container.
@@ -203,7 +202,6 @@ in
     instances.genos = {
       enable = true;
       envFile = "/home/raz/.config/hermes/.env.genos";
-      neutts.enable = false;
       settings = {
         model = {
           provider = "deepseek";

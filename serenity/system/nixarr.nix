@@ -7,7 +7,7 @@ in
     enable = true;
 
     mediaDir = "/data/media";
-    stateDir = "/data/media/.state/nixarr";
+    stateDir = "/data/.state/nixarr";
 
     vpn = {
       enable = false;
@@ -16,6 +16,11 @@ in
 
     jellyfin = {
       enable = true;
+      # Two access paths, both hitting the same 0.0.0.0:8096 listener:
+      #   - https://j.shunkan.app via the Cloudflare Tunnel in
+      #     serenity/hm/services/cloudflared.nix (8096 is not firewalled open).
+      #   - https://raz.com via nginx + ACME from expose.https below, which
+      #     also opens ports 80/443.
       expose.https = {
         enable = true;
         domainName = "raz.com";
