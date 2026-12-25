@@ -124,8 +124,9 @@ let
       userName = "hermes-${name}";
       stateDir = "/var/lib/hermes-${name}";
       camofoxStateDir = "/var/lib/hermes-camofox-${name}";
+      camofoxEnabled = alter.camofox.enable;
       settings = lib.recursiveUpdate commonSettings (lib.recursiveUpdate (
-        {
+        lib.optionalAttrs camofoxEnabled {
           browser.camofox.user_id = userName;
         }
       ) alter.settings);
@@ -134,6 +135,7 @@ let
         image = alter.image;
         package = hermesPackage.outPath;
         network = networkName;
+        extraDockerArgs = alter.extraDockerArgs;
       });
       alterCommand = pkgs.writeShellScriptBin commandName ''
         docker=/run/current-system/sw/bin/docker
@@ -173,7 +175,7 @@ let
         '';
       };
 
-      systemd.services.${camofoxServiceName} = {
+      systemd.services.${camofoxServiceName} = lib.mkIf camofoxEnabled {
         description = "Dedicated Camofox service for Hermes alter ${name}";
         wantedBy = [ "multi-user.target" ];
         after = [
@@ -213,13 +215,12 @@ let
         after = [
           "docker.service"
           "${networkName}-network.service"
-          "${camofoxServiceName}.service"
-        ];
+        ] ++ lib.optional camofoxEnabled "${camofoxServiceName}.service"
+          ++ alter.extraAfter;
         requires = [
           "docker.service"
           "${networkName}-network.service"
-          "${camofoxServiceName}.service"
-        ];
+        ] ++ lib.optional camofoxEnabled "${camofoxServiceName}.service";
         path = [ pkgs.docker-client pkgs.coreutils pkgs.nix ];
         preStart = ''
           test -f ${lib.escapeShellArg alter.envFile} || {
@@ -235,13 +236,21 @@ let
             ${stateDir}/.hermes/logs \
             ${stateDir}/.hermes/memories
           install -o ${userName} -g ${userName} -m 0640 ${configFile} ${stateDir}/.hermes/config.yaml
+          ${lib.optionalString (alter.soulFile != null) ''
+            install -o ${userName} -g ${userName} -m 0640 ${alter.soulFile} ${stateDir}/.hermes/SOUL.md
+          ''}
           install -o ${userName} -g ${userName} -m 0640 /dev/null ${stateDir}/.hermes/.env
           cat ${lib.escapeShellArg alter.envFile} >> ${stateDir}/.hermes/.env
           cat >> ${stateDir}/.hermes/.env <<'HERMES_ALTER_ENV_EOF'
-          CAMOFOX_URL=http://${camofoxServiceName}:9377
+          ${lib.optionalString camofoxEnabled "CAMOFOX_URL=http://${camofoxServiceName}:9377"}
           DISCORD_ALLOW_ALL_USERS=false
           DISCORD_ALLOW_BOTS=none
           HERMES_ALTER_ENV_EOF
+          ${lib.optionalString (alter.extraEnv != "") ''
+            cat >> ${stateDir}/.hermes/.env <<'HERMES_ALTER_EXTRA_ENV_EOF'
+            ${alter.extraEnv}
+            HERMES_ALTER_EXTRA_ENV_EOF
+          ''}
 
           ln -sfn ${hermesPackage} ${stateDir}/current-package
           ln -sfn ${containerEntrypoint} ${stateDir}/current-entrypoint
@@ -263,7 +272,7 @@ let
               --env HERMES_MANAGED=true \
               --env HOME=/home/hermes \
               --env MESSAGING_CWD=/data/workspace \
-              ${alter.image} \
+              ${lib.concatMapStrings (arg: "${lib.escapeShellArg arg} \\\n    ") alter.extraDockerArgs}${alter.image} \
               /data/current-package/bin/hermes gateway run --replace
             echo ${identity} > ${stateDir}/.container-identity
           fi
@@ -315,6 +324,36 @@ in
             default = { };
             description = "Hermes settings merged over the isolated alter defaults.";
           };
+          soulFile = mkOption {
+            type = types.nullOr types.path;
+            default = null;
+            description = "Optional SOUL.md persona installed into this alter's HERMES_HOME.";
+          };
+          camofox = mkOption {
+            type = types.submodule {
+              options.enable = mkOption {
+                type = types.bool;
+                default = true;
+                description = "Run a dedicated Camofox browser service for this alter.";
+              };
+            };
+            default = { };
+          };
+          extraDockerArgs = mkOption {
+            type = types.listOf types.str;
+            default = [ ];
+            description = "Extra docker create arguments for this alter container.";
+          };
+          extraAfter = mkOption {
+            type = types.listOf types.str;
+            default = [ ];
+            description = "Extra systemd units this alter should start after.";
+          };
+          extraEnv = mkOption {
+            type = types.lines;
+            default = "";
+            description = "Extra non-secret environment lines appended to this alter's .env.";
+          };
         };
       }));
       default = { };
@@ -328,5 +367,6 @@ in
     (mkIf cfg.instances.jarvis.enable (mkAlter "jarvis" cfg.instances.jarvis))
     (mkIf cfg.instances.vasilisa.enable (mkAlter "vasilisa" cfg.instances.vasilisa))
     (mkIf cfg.instances.genos.enable (mkAlter "genos" cfg.instances.genos))
+    (mkIf cfg.instances.eva01.enable (mkAlter "eva01" cfg.instances.eva01))
   ]);
 }
