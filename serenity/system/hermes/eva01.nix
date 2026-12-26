@@ -126,7 +126,10 @@ in
       "docker.service"
       "hermes-alter-eva01-network.service"
     ];
-    path = [ pkgs.docker-client ];
+    path = [
+      pkgs.docker-client
+      pkgs.coreutils
+    ];
     serviceConfig = {
       Type = "simple";
       Restart = "on-failure";
@@ -137,7 +140,11 @@ in
     };
     preStart = ''
       docker rm --force ${signalServiceName} 2>/dev/null || true
-      install -d -o ${signalUser} -g ${signalUser} -m 0770 ${signalStateDir} ${signalDataDir}
+      # systemd StateDirectory owns this path as root because the unit has no
+      # User=. install -d leaves an existing directory's owner unchanged.
+      install -d -m 0770 ${signalStateDir} ${signalDataDir}
+      chown -R ${signalUser}:${signalUser} ${signalStateDir}
+      chmod 0770 ${signalStateDir} ${signalDataDir}
     '';
     script = ''
       if [ -z "''${SIGNAL_ACCOUNT:-}" ]; then

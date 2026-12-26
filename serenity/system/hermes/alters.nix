@@ -251,6 +251,15 @@ let
             exit 1
           }
 
+          ${lib.optionalString rootless ''
+            # systemd StateDirectory creates this path as root:root. install -d
+            # does not chown an existing directory, so the rootless container
+            # could not create /data/.codex or other top-level state.
+            chown ${userName}:${userName} ${stateDir}
+            chmod 0750 ${stateDir}
+            install -d -m 0750 ${stateDir}/.codex
+            chown ${userName}:${userName} ${stateDir}/.codex
+          ''}
           install -d -o ${userName} -g ${userName} -m 0750 ${stateDir}/home ${stateDir}/workspace
           install -d -o ${userName} -g ${userName} -m 0750 \
             ${stateDir}/.hermes \
