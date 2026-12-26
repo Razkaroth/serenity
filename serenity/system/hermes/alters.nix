@@ -255,10 +255,36 @@ let
             # systemd StateDirectory creates this path as root:root. install -d
             # does not chown an existing directory, so the rootless container
             # could not create /data/.codex or other top-level state.
-            chown ${userName}:${userName} ${stateDir}
+            # Refuse redirected entries: the container can write this tree, and
+            # a later root preStart must not chown or install through a symlink.
+            require_real_dir() {
+              if [ -L "$1" ] || { [ -e "$1" ] && [ ! -d "$1" ]; }; then
+                echo "refusing non-directory or symlink: $1" >&2
+                exit 1
+              fi
+            }
+            require_real_file_slot() {
+              if [ -L "$1" ] || { [ -e "$1" ] && [ ! -f "$1" ]; }; then
+                echo "refusing non-file or symlink: $1" >&2
+                exit 1
+              fi
+            }
+            require_real_dir ${stateDir}
+            chown --no-dereference ${userName}:${userName} ${stateDir}
             chmod 0750 ${stateDir}
+            require_real_dir ${stateDir}/.codex
             install -d -m 0750 ${stateDir}/.codex
-            chown ${userName}:${userName} ${stateDir}/.codex
+            chown --no-dereference ${userName}:${userName} ${stateDir}/.codex
+            require_real_dir ${stateDir}/home
+            require_real_dir ${stateDir}/workspace
+            require_real_dir ${stateDir}/.hermes
+            require_real_dir ${stateDir}/.hermes/cron
+            require_real_dir ${stateDir}/.hermes/sessions
+            require_real_dir ${stateDir}/.hermes/logs
+            require_real_dir ${stateDir}/.hermes/memories
+            require_real_file_slot ${stateDir}/.hermes/config.yaml
+            require_real_file_slot ${stateDir}/.hermes/SOUL.md
+            require_real_file_slot ${stateDir}/.hermes/.env
           ''}
           install -d -o ${userName} -g ${userName} -m 0750 ${stateDir}/home ${stateDir}/workspace
           install -d -o ${userName} -g ${userName} -m 0750 \

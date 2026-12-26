@@ -142,8 +142,21 @@ in
       docker rm --force ${signalServiceName} 2>/dev/null || true
       # systemd StateDirectory owns this path as root because the unit has no
       # User=. install -d leaves an existing directory's owner unchanged.
+      # Refuse redirected entries before any privileged chown or chmod.
+      for path in ${signalStateDir} ${signalDataDir}; do
+        if [ -L "$path" ] || { [ -e "$path" ] && [ ! -d "$path" ]; }; then
+          echo "refusing non-directory or symlink: $path" >&2
+          exit 1
+        fi
+      done
       install -d -m 0770 ${signalStateDir} ${signalDataDir}
-      chown -R ${signalUser}:${signalUser} ${signalStateDir}
+      for path in ${signalStateDir} ${signalDataDir}; do
+        if [ -L "$path" ] || [ ! -d "$path" ]; then
+          echo "refusing non-directory or symlink: $path" >&2
+          exit 1
+        fi
+      done
+      chown -R --no-dereference ${signalUser}:${signalUser} ${signalStateDir}
       chmod 0770 ${signalStateDir} ${signalDataDir}
     '';
     script = ''
