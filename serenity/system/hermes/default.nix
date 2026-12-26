@@ -18,6 +18,7 @@ in
     ./c2-server.nix
     ./plugins.nix
     ./spawn-hermes.nix
+    ./eva01.nix
   ];
 
   # The host CLI uses sudo -n docker to enter the root-owned Hermes container.

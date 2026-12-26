@@ -77,6 +77,13 @@ let
 
     exec setpriv --reuid="$HERMES_UID" --regid="$HERMES_GID" --init-groups "$@"
   '';
+  rootlessEntrypoint = pkgs.writeShellScript "hermes-alter-rootless-entrypoint" ''
+    set -eu
+    # Rootless alters never become root and never install sudo. Host units
+    # pre-create state directories owned by the alter UID:GID.
+    mkdir -p "''${HOME}/.local/state/hermes/gateway-locks"
+    exec "$@"
+  '';
 
   commonSettings = {
     custom_providers = [
@@ -124,8 +131,23 @@ let
       userName = "hermes-${name}";
       stateDir = "/var/lib/hermes-${name}";
       camofoxStateDir = "/var/lib/hermes-camofox-${name}";
+      camofoxEnabled = alter.camofox.enable;
+      rootless = alter.rootless;
+      entrypoint = if rootless then rootlessEntrypoint else containerEntrypoint;
+      dockerUserArgs =
+        lib.optionals rootless [
+          "--user"
+          ''"$(id -u ${userName}):$(id -g ${userName})"''
+        ];
+      hardeningArgs = lib.optionals rootless [
+        "--security-opt=no-new-privileges:true"
+        "--cap-drop=ALL"
+        "--read-only"
+        "--tmpfs"
+        "/tmp:rw,nosuid,nodev,noexec"
+      ];
       settings = lib.recursiveUpdate commonSettings (lib.recursiveUpdate (
-        {
+        lib.optionalAttrs camofoxEnabled {
           browser.camofox.user_id = userName;
         }
       ) alter.settings);
@@ -134,17 +156,20 @@ let
         image = alter.image;
         package = hermesPackage.outPath;
         network = networkName;
+        extraDockerArgs = alter.extraDockerArgs;
+        rootless = alter.rootless;
       });
+      execUser = if rootless then ''"$(id -u ${userName}):$(id -g ${userName})"'' else "hermes";
       alterCommand = pkgs.writeShellScriptBin commandName ''
         docker=/run/current-system/sw/bin/docker
         container=${serviceName}
 
         if [ -t 0 ] && [ -t 1 ]; then
-          exec /run/wrappers/bin/sudo -n "$docker" exec --interactive --tty --user hermes "$container" \
+          exec /run/wrappers/bin/sudo -n "$docker" exec --interactive --tty --user ${execUser} "$container" \
             /data/current-package/bin/hermes "$@"
         fi
 
-        exec /run/wrappers/bin/sudo -n "$docker" exec --user hermes "$container" \
+        exec /run/wrappers/bin/sudo -n "$docker" exec --user ${execUser} "$container" \
           /data/current-package/bin/hermes "$@"
       '';
     in
@@ -173,7 +198,7 @@ let
         '';
       };
 
-      systemd.services.${camofoxServiceName} = {
+      systemd.services.${camofoxServiceName} = lib.mkIf camofoxEnabled {
         description = "Dedicated Camofox service for Hermes alter ${name}";
         wantedBy = [ "multi-user.target" ];
         after = [
@@ -213,13 +238,12 @@ let
         after = [
           "docker.service"
           "${networkName}-network.service"
-          "${camofoxServiceName}.service"
-        ];
+        ] ++ lib.optional camofoxEnabled "${camofoxServiceName}.service"
+          ++ alter.extraAfter;
         requires = [
           "docker.service"
           "${networkName}-network.service"
-          "${camofoxServiceName}.service"
-        ];
+        ] ++ lib.optional camofoxEnabled "${camofoxServiceName}.service";
         path = [ pkgs.docker-client pkgs.coreutils pkgs.nix ];
         preStart = ''
           test -f ${lib.escapeShellArg alter.envFile} || {
@@ -227,6 +251,41 @@ let
             exit 1
           }
 
+          ${lib.optionalString rootless ''
+            # systemd StateDirectory creates this path as root:root. install -d
+            # does not chown an existing directory, so the rootless container
+            # could not create /data/.codex or other top-level state.
+            # Refuse redirected entries: the container can write this tree, and
+            # a later root preStart must not chown or install through a symlink.
+            require_real_dir() {
+              if [ -L "$1" ] || { [ -e "$1" ] && [ ! -d "$1" ]; }; then
+                echo "refusing non-directory or symlink: $1" >&2
+                exit 1
+              fi
+            }
+            require_real_file_slot() {
+              if [ -L "$1" ] || { [ -e "$1" ] && [ ! -f "$1" ]; }; then
+                echo "refusing non-file or symlink: $1" >&2
+                exit 1
+              fi
+            }
+            require_real_dir ${stateDir}
+            chown --no-dereference ${userName}:${userName} ${stateDir}
+            chmod 0750 ${stateDir}
+            require_real_dir ${stateDir}/.codex
+            install -d -m 0750 ${stateDir}/.codex
+            chown --no-dereference ${userName}:${userName} ${stateDir}/.codex
+            require_real_dir ${stateDir}/home
+            require_real_dir ${stateDir}/workspace
+            require_real_dir ${stateDir}/.hermes
+            require_real_dir ${stateDir}/.hermes/cron
+            require_real_dir ${stateDir}/.hermes/sessions
+            require_real_dir ${stateDir}/.hermes/logs
+            require_real_dir ${stateDir}/.hermes/memories
+            require_real_file_slot ${stateDir}/.hermes/config.yaml
+            require_real_file_slot ${stateDir}/.hermes/SOUL.md
+            require_real_file_slot ${stateDir}/.hermes/.env
+          ''}
           install -d -o ${userName} -g ${userName} -m 0750 ${stateDir}/home ${stateDir}/workspace
           install -d -o ${userName} -g ${userName} -m 0750 \
             ${stateDir}/.hermes \
@@ -235,18 +294,26 @@ let
             ${stateDir}/.hermes/logs \
             ${stateDir}/.hermes/memories
           install -o ${userName} -g ${userName} -m 0640 ${configFile} ${stateDir}/.hermes/config.yaml
+          ${lib.optionalString (alter.soulFile != null) ''
+            install -o ${userName} -g ${userName} -m 0640 ${alter.soulFile} ${stateDir}/.hermes/SOUL.md
+          ''}
           install -o ${userName} -g ${userName} -m 0640 /dev/null ${stateDir}/.hermes/.env
           cat ${lib.escapeShellArg alter.envFile} >> ${stateDir}/.hermes/.env
           cat >> ${stateDir}/.hermes/.env <<'HERMES_ALTER_ENV_EOF'
-          CAMOFOX_URL=http://${camofoxServiceName}:9377
+          ${lib.optionalString camofoxEnabled "CAMOFOX_URL=http://${camofoxServiceName}:9377"}
           DISCORD_ALLOW_ALL_USERS=false
           DISCORD_ALLOW_BOTS=none
           HERMES_ALTER_ENV_EOF
+          ${lib.optionalString (alter.extraEnv != "") ''
+            cat >> ${stateDir}/.hermes/.env <<'HERMES_ALTER_EXTRA_ENV_EOF'
+            ${alter.extraEnv}
+            HERMES_ALTER_EXTRA_ENV_EOF
+          ''}
 
           ln -sfn ${hermesPackage} ${stateDir}/current-package
-          ln -sfn ${containerEntrypoint} ${stateDir}/current-entrypoint
+          ln -sfn ${entrypoint} ${stateDir}/current-entrypoint
           ${pkgs.nix}/bin/nix-store --add-root ${stateDir}/.gc-root --indirect -r ${hermesPackage} 2>/dev/null || true
-          ${pkgs.nix}/bin/nix-store --add-root ${stateDir}/.gc-root-entrypoint --indirect -r ${containerEntrypoint} 2>/dev/null || true
+          ${pkgs.nix}/bin/nix-store --add-root ${stateDir}/.gc-root-entrypoint --indirect -r ${entrypoint} 2>/dev/null || true
 
           if ! docker inspect ${serviceName} >/dev/null 2>&1 || [ ! -f ${stateDir}/.container-identity ] || [ "$(cat ${stateDir}/.container-identity)" != "${identity}" ]; then
             docker rm --force ${serviceName} 2>/dev/null || true
@@ -263,7 +330,7 @@ let
               --env HERMES_MANAGED=true \
               --env HOME=/home/hermes \
               --env MESSAGING_CWD=/data/workspace \
-              ${alter.image} \
+              ${lib.concatMapStrings (arg: "${arg} \\\n    ") dockerUserArgs}${lib.concatMapStrings (arg: "${lib.escapeShellArg arg} \\\n    ") hardeningArgs}${lib.concatMapStrings (arg: "${lib.escapeShellArg arg} \\\n    ") alter.extraDockerArgs}${alter.image} \
               /data/current-package/bin/hermes gateway run --replace
             echo ${identity} > ${stateDir}/.container-identity
           fi
@@ -315,6 +382,41 @@ in
             default = { };
             description = "Hermes settings merged over the isolated alter defaults.";
           };
+          soulFile = mkOption {
+            type = types.nullOr types.path;
+            default = null;
+            description = "Optional SOUL.md persona installed into this alter's HERMES_HOME.";
+          };
+          camofox = mkOption {
+            type = types.submodule {
+              options.enable = mkOption {
+                type = types.bool;
+                default = true;
+                description = "Run a dedicated Camofox browser service for this alter.";
+              };
+            };
+            default = { };
+          };
+          extraDockerArgs = mkOption {
+            type = types.listOf types.str;
+            default = [ ];
+            description = "Extra docker create arguments for this alter container.";
+          };
+          extraAfter = mkOption {
+            type = types.listOf types.str;
+            default = [ ];
+            description = "Extra systemd units this alter should start after.";
+          };
+          extraEnv = mkOption {
+            type = types.lines;
+            default = "";
+            description = "Extra non-secret environment lines appended to this alter's .env.";
+          };
+          rootless = mkOption {
+            type = types.bool;
+            default = false;
+            description = "Run the alter container as the host alter UID:GID with no sudo and no root entrypoint.";
+          };
         };
       }));
       default = { };
@@ -328,5 +430,6 @@ in
     (mkIf cfg.instances.jarvis.enable (mkAlter "jarvis" cfg.instances.jarvis))
     (mkIf cfg.instances.vasilisa.enable (mkAlter "vasilisa" cfg.instances.vasilisa))
     (mkIf cfg.instances.genos.enable (mkAlter "genos" cfg.instances.genos))
+    (mkIf cfg.instances.eva01.enable (mkAlter "eva01" cfg.instances.eva01))
   ]);
 }
